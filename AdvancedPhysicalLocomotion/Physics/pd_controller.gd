@@ -73,8 +73,8 @@ static func compute_linear_force(
 ) -> Vector3:
 	var force := (target_pos - current_pos) * kp + (target_vel - current_vel) * kd
 	var mag := force.length()
-	if max_force > 0.0 and mag > max_force:
-		force = force * (max_force / max_force if max_force <= 0.0 else max_force / mag)
-	elif max_force <= 0.0:
+	if max_force <= 0.0:
 		return Vector3.ZERO
+	if mag > max_force:
+		force = force * (max_force / mag)
 	return force
