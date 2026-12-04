@@ -58,6 +58,17 @@ var _crouch_test := false
 var _crouch_test_done := false
 var _crouch_test_elapsed := 0.0
 var _spawn_guard := 2.0
+var _prev_com := Vector3.ZERO
+var _com_velocity := Vector3.ZERO
+var _step_state := {"active": false, "side": &"", "target": Vector3.ZERO,
+	"elapsed": 0.0, "duration": 0.34}
+var _step_cooldown := 0.0
+var _corrective_steps := 0
+var _last_balance_margin := 0.0
+var _balance_test := false
+var _balance_test_elapsed := 0.0
+var _balance_test_done := false
+var _balance_test_reported := false
 
 
 func _ready() -> void:
@@ -65,6 +76,7 @@ func _ready() -> void:
 	_move_test = OS.get_cmdline_args().has("--apl-move-test") or OS.get_cmdline_user_args().has("--apl-move-test")
 	_push_test = OS.get_cmdline_args().has("--apl-push-test") or OS.get_cmdline_user_args().has("--apl-push-test")
 	_crouch_test = OS.get_cmdline_args().has("--apl-crouch-test") or OS.get_cmdline_user_args().has("--apl-crouch-test")
+	_balance_test = OS.get_cmdline_args().has("--apl-balance-test") or OS.get_cmdline_user_args().has("--apl-balance-test")
 	_start_position = global_position
 	if _move_test:
 		print("[APL move-test] started")
@@ -200,6 +212,19 @@ func _physics_process(delta: float) -> void:
 			])
 			get_tree().quit()
 
+	if _balance_test:
+		_balance_test_elapsed += delta
+		if _balance_test_elapsed >= 1.0 and not _balance_test_done:
+			_balance_test_done = true
+			apply_velocity_kick(Vector3.RIGHT, 3.5)
+		if _balance_test_elapsed >= 3.5 and not _balance_test_reported:
+			_balance_test_reported = true
+			print("[APL balance-test] fallen=%s ragdoll=%s corrective_steps=%d margin=%.3f state=%s" % [
+				str(fallen), str(ragdoll_active), _corrective_steps,
+				_last_balance_margin, locomotion_state
+			])
+			get_tree().quit()
+
 	if _move_test:
 		_test_elapsed += delta
 		if _test_elapsed <= delta:
@@ -300,8 +325,9 @@ func _apply_locomotion_references(delta: float) -> void:
 			Vector3.BACK.rotated(Vector3.UP, rotation.y), pelvis.get_rid(),
 			locomotion_settings.wall_detect_distance)
 		if surface["hit"] and String(surface["kind"]) == "wall":
-			_grip_manager.set_grip(&"hand_l", surface)
-			_grip_manager.set_grip(&"hand_r", surface)
+			var wall_normal: Vector3 = surface["normal"]
+			_grip_manager.set_grip(&"hand_l", wall_point + Vector3(-0.11, 0.22, 0.03), wall_normal)
+			_grip_manager.set_grip(&"hand_r", wall_point + Vector3(0.11, 0.22, 0.03), wall_normal)
 		if hand_l != null:
 			var shoulder_l := physical_skeleton.get_segment(&"upperarm_l")
 			var elbow_l := physical_skeleton.get_segment(&"lowerarm_l")
@@ -355,9 +381,19 @@ func _apply_support_and_balance(delta: float) -> void:
 	_update_foot_locks(left_foot, right_foot)
 
 	var com := _center_of_mass()
-	var balance: Dictionary = BALANCE_SCRIPT.analyze(com, left_foot, right_foot, physics_settings)
+	if delta > 0.0:
+		var instant := (com - _prev_com) / delta
+		_com_velocity = _com_velocity.lerp(Vector3(instant.x, 0.0, instant.z), 0.4)
+	_prev_com = com
+	var balance: Dictionary = BALANCE_SCRIPT.analyze(com, _com_velocity, left_foot,
+		right_foot, physics_settings, _facing())
+	_last_balance_margin = float(balance["margin"])
 	var correction: Vector3 = balance["correction"]
 	pelvis.queue_virtual_force(Vector3(correction.x * 900.0, 0.0, correction.z * 900.0))
+
+	_step_cooldown = maxf(_step_cooldown - delta, 0.0)
+	_update_corrective_step(balance)
+	_apply_step_forces(delta)
 
 	var pelvis_upright := APLPDController.compute_joint_torque(
 		pelvis.global_transform.basis,
@@ -403,6 +439,8 @@ func _apply_support_and_balance(delta: float) -> void:
 		-physics_settings.max_leg_support_force * 0.35,
 		physics_settings.max_leg_support_force * 0.35))
 
+	_apply_grip_forces(delta)
+
 
 func _update_foot_locks(left_foot: APLBodySegment, right_foot: APLBodySegment) -> void:
 	var left_origin := skeleton.global_transform * skeleton.get_bone_global_pose(
@@ -412,10 +450,15 @@ func _update_foot_locks(left_foot: APLBodySegment, right_foot: APLBodySegment) -
 	_left_floor_ray.global_position = left_origin + Vector3(0.0, 0.55, 0.0)
 	_right_floor_ray.global_position = right_origin + Vector3(0.0, 0.55, 0.0)
 
-	_update_one_foot_lock(left_foot, _left_floor_ray, _left_ground_lock,
-		_left_lock_active)
-	_update_one_foot_lock(right_foot, _right_floor_ray, _right_ground_lock,
-		_right_lock_active)
+	var stepping := bool(_step_state["active"]) and physical_skeleton != null \
+		and physical_skeleton.get_segment(_step_state["side"]) != null
+	var stepping_side: StringName = _step_state["side"] if stepping else &""
+	if stepping_side != &"foot_l":
+		_update_one_foot_lock(left_foot, _left_floor_ray, _left_ground_lock,
+			_left_lock_active)
+	if stepping_side != &"foot_r":
+		_update_one_foot_lock(right_foot, _right_floor_ray, _right_ground_lock,
+			_right_lock_active)
 
 
 func _update_one_foot_lock(foot: APLBodySegment, ray: RayCast3D,
@@ -444,6 +487,117 @@ func _update_one_foot_lock(foot: APLBodySegment, ray: RayCast3D,
 			_left_lock_active = false
 		else:
 			_right_lock_active = false
+
+
+func _facing() -> Vector3:
+	if planar_velocity.length_squared() > 0.04:
+		return Vector3(planar_velocity.x, 0.0, planar_velocity.z).normalized()
+	var forward := -global_transform.basis.z
+	forward.y = 0.0
+	return forward.normalized() if forward.length_squared() > 0.0001 else Vector3.BACK
+
+
+## Requests a corrective step when the capture point leaves the support
+## region and no step is already in flight. During fast locomotion the
+## reference gait already repositions the supports, so stepping is limited
+## to sub-run speeds and grounded states.
+func _update_corrective_step(balance: Dictionary) -> void:
+	if _step_state["active"] or not bool(balance["needs_step"]):
+		return
+	if fallen or ragdoll_active:
+		return
+	if locomotion_state == "climb" or locomotion_state == "wall_run":
+		return
+	var speed := planar_velocity.length()
+	if speed >= locomotion_settings.run_speed:
+		return
+	var margin := float(balance["margin"])
+	var threshold := physics_settings.support_margin
+	if speed >= 0.5:
+		threshold *= 2.5
+	if margin < threshold:
+		return
+	if _step_cooldown > 0.0 or _spawn_guard > 0.0:
+		return
+	_start_corrective_step(balance)
+
+
+func _start_corrective_step(balance: Dictionary) -> void:
+	var side: StringName = balance["step_side"]
+	if side == &"":
+		return
+	var foot := physical_skeleton.get_segment(side)
+	if foot == null:
+		return
+	var capture: Vector3 = balance["capture_point"]
+	var capture_ground := Vector3(capture.x, foot.global_position.y, capture.z)
+	var target := STEP_SCRIPT.plan_step_target(side, foot.global_position,
+		capture_ground, _facing(), planar_velocity.length(), locomotion_settings)
+
+	var query := PhysicsRayQueryParameters3D.create(
+		target + Vector3(0.0, 0.5, 0.0), target + Vector3(0.0, -1.2, 0.0))
+	var excluded: Array[RID] = []
+	for segment_name in physical_skeleton.segments:
+		excluded.append((physical_skeleton.segments[segment_name] as APLBodySegment).get_rid())
+	query.exclude = excluded
+	var hit := get_world_3d().direct_space_state.intersect_ray(query)
+	if hit.is_empty():
+		return
+	target.y = hit.position.y
+
+	_step_state = {"active": true, "side": side, "target": target,
+		"elapsed": 0.0, "duration": locomotion_settings.step_duration}
+	_corrective_steps += 1
+	_step_cooldown = locomotion_settings.step_duration + 0.12
+	if side == &"foot_l":
+		_left_lock_active = false
+	else:
+		_right_lock_active = false
+
+
+## Drives the stepping foot along an arc: horizontal spring-damper toward the
+## planned target plus a sinusoidal lift. The foot lock stays released until
+## the step completes, then the standard ground lock re-engages on contact.
+func _apply_step_forces(delta: float) -> void:
+	if not bool(_step_state["active"]):
+		return
+	var side: StringName = _step_state["side"]
+	var foot := physical_skeleton.get_segment(side)
+	if foot == null:
+		_step_state["active"] = false
+		return
+	_step_state["elapsed"] = float(_step_state["elapsed"]) + delta
+	var progress := clampf(float(_step_state["elapsed"])
+		/ maxf(float(_step_state["duration"]), 0.05), 0.0, 1.0)
+	var lift := sin(progress * PI) * locomotion_settings.step_height
+	var target: Vector3 = _step_state["target"]
+	var desired := target + Vector3(0.0, lift + 0.04, 0.0)
+	var force := APLPDController.compute_linear_force(
+		foot.global_position, desired, foot.linear_velocity, Vector3.ZERO,
+		2600.0, 320.0, physics_settings.max_leg_support_force * 0.5)
+	foot.queue_virtual_force(force)
+	if side == &"foot_l":
+		_left_lock_active = false
+	else:
+		_right_lock_active = false
+	if progress >= 1.0:
+		_step_state["active"] = false
+
+
+## Applies (or clears) the active hand grips as real constraint forces.
+func _apply_grip_forces(delta: float) -> void:
+	if locomotion_state != "climb":
+		if _grip_manager.has_any_grip():
+			_grip_manager.clear_all()
+		return
+	for hand_name in [&"hand_l", &"hand_r"]:
+		var hand := physical_skeleton.get_segment(hand_name)
+		if hand == null:
+			continue
+		var res: Dictionary = _grip_manager.update(hand_name, hand,
+			locomotion_settings, delta)
+		if bool(res["active"]):
+			hand.queue_virtual_force(res["force"])
 
 
 func _center_of_mass() -> Vector3:
@@ -566,6 +720,15 @@ func _animation(animation_name: String) -> void:
 	reference_animation = animation_name
 
 
+## Injects a pure velocity perturbation (test / external impacts).
+## The balance system must then recover with a real corrective step or fall.
+func apply_velocity_kick(direction: Vector3, speed: float) -> void:
+	var pelvis := physical_skeleton.get_pelvis() if physical_skeleton != null else null
+	if pelvis == null:
+		return
+	pelvis.linear_velocity += direction.normalized() * speed
+
+
 func apply_push(direction: Vector3, strength: float = 1.0) -> void:
 	var pelvis := physical_skeleton.get_pelvis()
 	if pelvis != null:
@@ -585,6 +748,11 @@ func get_debug_dictionary() -> Dictionary:
 		"com": com,
 		"fallen": fallen,
 		"ragdoll": ragdoll_active,
+		"balance_margin": _last_balance_margin,
+		"corrective_steps": _corrective_steps,
+		"stepping": bool(_step_state["active"]),
+		"grip_l": _grip_manager != null and _grip_manager.left_grip != null,
+		"grip_r": _grip_manager != null and _grip_manager.right_grip != null,
 	}
 
 

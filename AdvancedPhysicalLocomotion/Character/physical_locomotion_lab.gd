@@ -41,11 +41,15 @@ func _process(delta: float) -> void:
 	debug_label.text = (
 		"APL PHYSICAL LOCOMOTION\n"
 		+ "State: %s\nReference: %s\nSpeed: %.2f m/s\n"
-		+ "COM: (%.2f, %.2f, %.2f)\nFallen: %s  Ragdoll: %s"
+		+ "COM: (%.2f, %.2f, %.2f)\nFallen: %s  Ragdoll: %s\n"
+		+ "Balance margin: %.3f m\nCorrective steps: %d  Stepping: %s\n"
+		+ "Grips: L=%s  R=%s"
 	) % [
 		data["state"], data["reference"], data["speed"],
 		data["com"].x, data["com"].y, data["com"].z,
-		str(data["fallen"]), str(data["ragdoll"])
+		str(data["fallen"]), str(data["ragdoll"]),
+		float(data["balance_margin"]), int(data["corrective_steps"]),
+		str(data["stepping"]), str(data["grip_l"]), str(data["grip_r"])
 	]
 
 
